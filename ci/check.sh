@@ -5,7 +5,7 @@ exec 3>&1 >/dev/null 2>&1
 ulimit -c 0
 cd "$(dirname "$0")/.."
 out=$(mktemp -d "${TMPDIR:-/tmp}/board.XXXXXXXX")
-trap 'rm -f "$out/goodix" "$out/desktop" "$out/driver.o" "$out/errors" && rmdir "$out"' EXIT
+trap 'rm -f "$out/goodix" "$out/desktop" "$out/big" "$out/driver.o" "$out/errors" && rmdir "$out"' EXIT
 compile() {
     local phase=$1
     shift
@@ -24,7 +24,7 @@ flags=(-std=c++17 -O2 -Wall -Wextra -Werror)
 case "${1:-}" in
   host)
     sdk=$(xcrun --sdk macosx --show-sdk-path)
-    for name in goodix desktop; do
+    for name in goodix desktop big; do
       compile "$name" xcrun --sdk macosx clang++ -isysroot "$sdk" "${flags[@]}" \
           -UNDEBUG "package/tests/gts8u_$name.cpp" -o "$out/$name"
       "$out/$name" || { printf '%s synthetic test failed\n' "$name" >&3; exit 1; }
