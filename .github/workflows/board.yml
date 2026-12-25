@@ -1,0 +1,36 @@
+name: Board checks
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  drivers:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the selected public revision
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          git init -q
+          git -c credential.helper= fetch --depth=1 --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run synthetic Goodix and desktop tests
+        run: bash ci/check.sh host >/dev/null 2>&1
+      - name: Compile and verify the freestanding arm64e object
+        run: bash ci/check.sh arm64e >/dev/null 2>&1
+      - name: Check driver patch against the pinned X700 sources
+        run: bash ci/patch.sh >/dev/null 2>&1

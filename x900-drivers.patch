@@ -1,0 +1,716 @@
+--- a/package/Gts8TouchProbe.cpp
++++ b/package/Gts8TouchProbe.cpp
+@@ -1,10 +1,10 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Galaxy Tab S8 (SM-X700) touch: Novatek NT36523 on I2C, QUPv3 wrapper 1 SE0 at 0x00a80000 (Linux i2c-43,
+-// address 0x62, pins GPIO28/29 function qup8, interrupt GPIO46). Entry point touchProbeStart(), called by
+-// LegacyDisplayProbe.cpp on native-touch=1 after the display is up.
+-//
+-// Stage 1 (this file, gts8-touch-diag=1): read the clock votes, the pin configuration and the serial engine,
+-// try one I2C transfer, and stop with everything on the panic screen. No finger reports yet.
++// SM-X900 rev 05, Goodix GT6936. Reuse the X700 QUP1 SE0 and HID transport.
++// The X900 DTBO confirms 0x5d, GPIO46 and a portrait touch coordinate system.
++#include "Gts8uGoodix.h"
++#if defined(GTS8_TOUCH_MACOS) && GTS8_TOUCH_MACOS
++#include "QcomRpmh.h"
++#endif
+ #include <stdint.h>
+ #include <stddef.h>
+ #include <IOKit/IOLib.h>
+@@ -129,7 +129,8 @@
+     wr(se, DMA_TX_PTR_L, uint32_t(dmaPhys)); wr(se, DMA_TX_PTR_H, uint32_t(dmaPhys >> 32));
+     wr(se, DMA_TX_ATTR, 1); wr(se, DMA_TX_LEN, txLen);
+     *ws = waitXferOn(se, DMA_TX_STAT, DMA_TX_CLR);
+-    if ((*ws & 0x00fffffe) || !(*ws & 1u)) return 0;
++    // M_RX_IRQ (bit 7) is not a transfer failure. Check DMA faults too.
++    if ((*ws & 0x04ffff7e) || !(*ws & 1u)) return 0;
+   }
+   if (!rxLen) return 0;
+   uint8_t *buf = dmaVirt + 2048;
+@@ -152,12 +153,6 @@
+   return i2cXferOn(Bus{se, dmaVirt, dmaPhys}, addr, tx, txLen, rx, rxLen, ws);
+ }
+ 
+-// Finger reports (nt36xxx event map, firmware address 0x01 with the page at the event buffer 0x2FE00): 65 bytes from
+-// offset 0, ten 6-byte slots. Slot byte 0: id << 3 | status (Samsung: 0 finger, 3 glove, 5 palm); X = b1 << 4 | b3 >> 4; Y = b2 << 4 |
+-// b3 & 15, in panel pixels (novatek,resolution 1600 x 2560, the display's portrait orientation).
+-constexpr unsigned kSlots = 10, kPanelW = 1600, kPanelH = 2560;
+-// The HID side (NativeHidInput::touchSend) takes X in 0..30480 and Y in 0..20320 (the alioth contract).
+-constexpr long kHidW = 30480, kHidH = 20320;
+ void publish(unsigned count, const int *ids, const int *xs, const int *ys) {
+   native_touch_seq = native_touch_seq + 1;
+   __asm__ volatile("dmb ish" ::: "memory");
+@@ -170,12 +165,8 @@
+   if (gSink) gSink(gSinkContext);
+ }
+ 
+-// Polled: the interrupt (GPIO46, falling edge) is not routed yet. About 120 reads a second while a finger is down,
+-// 30 while the panel is idle.
+-unsigned gDiag;
+-// gts8-rotate (the display's fixed rotation, NativeLegacyDisplay.cpp): the contacts are given in the turned display's frame. 1: frame
+-// x = panel y, frame y = 1599 - panel x (2560 x 1600); 3: frame x = 2559 - panel y, frame y = panel x; 0: the panel's own portrait frame.
+ unsigned gRotate;
++uint32_t gEvents;
+ // Under heavy load the QUPv3 serial engine can wedge and stop answering the panel; the thread keeps polling but every read fails, and
+ // it never recovered without a reboot. Re-run geni_se_init (the serial-engine half of touchProbeStart) to un-wedge it. Register writes
+ // only, on the touch thread itself, so no locking and no scheduler changes (a thread-priority attempt panicked earlier).
+@@ -195,78 +186,170 @@
+   wr(se, CLK_SEL, 0); wr(se, M_CLK_CFG, (2u << 4) | 1); wr(se, SCL_CNT, (5u << 20) | (11u << 10) | 22u);
+ }
+ void seGeniReinit() { seGeniInitOn(se); }
++bool goodixOk(uint32_t st) {
++  return (st & 1u) && !(st & 0x00ffff7eu) && !((st >> 24) & 4u);
++}
++bool goodixRead(uint32_t reg, uint8_t *out, unsigned len) {
++  while (len) {
++    uint8_t addr[4];
++    gts8u::encodeAddress(addr, reg);
++    const unsigned block = len > 256 ? 256 : len;
++    uint32_t ws = 0;
++    const uint32_t rs = i2cXfer(gts8u::address, addr, 4, out, block, &ws);
++    if (!goodixOk(ws) || !goodixOk(rs)) {
++      native_touch_data0 = ws; native_touch_stage_value = rs;
++      return false;
++    }
++    reg += block; out += block; len -= block;
++  }
++  return true;
++}
++
++bool goodixAck() {
++  if (!gEvents) return false;
++  uint8_t msg[5] = {};
++  gts8u::encodeAddress(msg, gEvents);
++  uint32_t ws = 0;
++  i2cXfer(gts8u::address, msg, sizeof msg, nullptr, 0, &ws);
++  return goodixOk(ws);
++}
++
++#if defined(GTS8_TOUCH_MACOS) && GTS8_TOUCH_MACOS
++// The X900 overlay marks both touch supplies regulator-boot-on. If the
++// controller does not answer, reproduce sec_input_power's DVDD -> AVDD
++// sequence once, before gts8_input_done lets USB use the same active TCS.
++// No PMIC register pokes, disable requests, sleep votes or power cycling.
++bool goodixRails() {
++  constexpr unsigned dbSize = 0x20000, tcs = 2, block = 0xd00;
++  const vm_offset_t dbw = ml_io_map(0x80860000, dbSize), rsc = ml_io_map(0x17a20000, 0x10000);
++  if (!dbw || !rsc) return false;
++  uint8_t *db = static_cast<uint8_t *>(IOMallocData(dbSize));
++  if (!db) return false;
++  for (unsigned i = 0; i < dbSize; i += 4) {
++    uint32_t w = rd(dbw, i);
++    memcpy(db+i, &w, 4);
++  }
++  QcomRpmhResource io{}, analog{};
++  const bool found = !qcom_cmd_db_find(db, dbSize, "ldoc8", &io) &&
++                     !qcom_cmd_db_find(db, dbSize, "ldoc7", &analog);
++  IOFreeData(db, dbSize);
++  if (!found || io.address == analog.address || ((io.address | analog.address) & 3u) ||
++      io.address > UINT32_MAX-8 || analog.address > UINT32_MAX-8) return false;
++  const QcomRscLayout layout = qcom_rsc_layout(rd(rsc, 0));
++  auto vote = [&](uint32_t address, uint32_t mv) {
++    const uint32_t base = block + tcs * layout.tcs_stride;
++    if (rd(rsc, base + layout.cmd_enable) || !rd(rsc, base + layout.status)) {
++      printf("gts8u-touch: active TCS unavailable\n");
++      return false;
++    }
++    // Linux rpmh-rsc.c: command status follows CMD_DATA on both v2 and v3.
++    const uint32_t vs = base + layout.cmd_data + 4, es = vs + layout.cmd_stride;
++    gts8u::RailCompletion completion(rd(rsc, vs), rd(rsc, es));
++    const uint32_t addrs[] = {address, address+4}, values[] = {mv, 1};
++    QcomRpmhWrite writes[16];
++    const unsigned n = qcom_rpmh_active_request(&layout, tcs, addrs, values, 2, writes, 16);
++    if (!n) return false;
++    for (unsigned i = 0; i < n; ++i) wr(rsc, block + writes[i].offset, writes[i].value);
++    bool done = false, irq = false;
++    for (unsigned i = 0; i < 50 && !done; ++i) {
++      irq = (rd(rsc, block + layout.irq_status) & (1u << tcs)) != 0;
++      done = completion.sample(rd(rsc, base + layout.status) != 0, irq, rd(rsc, vs), rd(rsc, es));
++      if (!done) IOSleep(1);
++    }
++    printf("gts8u-touch: rail %u idle=%x irq=%u cmd=%x/%x done=%u\n",
++           mv, rd(rsc, base + layout.status), unsigned(irq), rd(rsc, vs), rd(rsc, es), unsigned(done));
++    const unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
++    for (unsigned i = 0; i < m; ++i) wr(rsc, block + writes[i].offset, writes[i].value);
++    return done;
++  };
++  if (!vote(io.address, 1800)) return false;
++  IOSleep(1);
++  if (!vote(analog.address, 3300)) return false;
++  IOSleep(205);
++  return true;
++}
++#endif
++
++bool goodixIdentify(bool *answered = nullptr) {
++  // Use the running controller firmware. Never upload a sensor config or
++  // guess a register to write if XBL left the rails or controller off.
++  static uint8_t info[gts8u::maxInfo];
++  gEvents = 0;
++  for (unsigned i = 0; i < 3; ++i) {
++    if (!gts8u::waitForBus([](unsigned off) {return rd(se, off);},
++                           [](unsigned off, unsigned v) {wr(se, off, v);}, [] {IOSleep(1);})) {
++      printf("gts8u-touch: bus unavailable status=%x ios=%x\n", rd(se, STATUS), rd(se, 0x908));
++      return false;
++    }
++    if (goodixRead(gts8u::icInfo, info, 2)) {
++      if (answered) *answered = true;
++      const unsigned len = gts8u::le16(info);
++      if (len >= 32 && len < sizeof info && goodixRead(gts8u::icInfo, info, len)) {
++        gEvents = gts8u::eventAddress(info, len);
++        if (gEvents) {
++          native_touch_app_id = gEvents;
++          printf("gts8u-touch: Berlin info %u bytes, events 0x%x, rotation %u\n", len, gEvents, gRotate);
++          return true;
++        }
++        printf("gts8u-touch: unsupported or corrupt IC info (%u bytes)\n", len);
++      } else if (i == 2) {
++        printf("gts8u-touch: IC body unavailable len=%u tx=%x rx=%x\n", len, native_touch_data0, native_touch_stage_value);
++      }
++    } else {
++      printf("gts8u-touch: IC read failed tx=%x rx=%x\n", native_touch_data0, native_touch_stage_value);
++    }
++    IOSleep(10);
++  }
++  return false;
++}
++
+ void touchThread(void *, wait_result_t) {
+-  thread_set_thread_name(current_thread(), "gts8-touch");
+-  static const uint8_t reg0[1] = {0x00};
+-  uint8_t ev[66];
+-  unsigned lastCount = 0, errors = 0, okReads = 0, fingerFrames = 0, changed = 0, consecFail = 0, recoveries = 0;
+-  uint8_t prev[12] = {}, seen0[8] = {}, seen6[4] = {};
+-  unsigned nSeen0 = 0, nSeen6 = 0, minX = 0xffff, maxX = 0, minY = 0xffff, maxY = 0;
+-  uint64_t start = mach_absolute_time(), limit;
+-  nanoseconds_to_absolutetime(150ull * 1000000000ull, &limit);
++  thread_set_thread_name(current_thread(), "gts8u-goodix");
++  uint8_t ev[gts8u::maxPacket];
++  gts8u::Contacts contacts{};
++  unsigned lastCount = 0, failures = 0;
++  int ids[gts8u::slots], xs[gts8u::slots], ys[gts8u::slots];
+   for (;;) {
+-    if (gDiag == 2 && mach_absolute_time() - start > limit) {
+-      panic("gts8 touch run: ok %u err %u changed %u fingers %u sink %d hid %u last %08x | HID stage %u split %u obs2 %u/%x obs3 %u/%x obs4 %u/%x obs6 %u/%x edge %u %u %u %u multi %u %u %u | b0 %02x %02x %02x %02x %02x %02x %02x %02x (%u) | "
+-            "b6 %02x %02x %02x %02x (%u) | x %u-%u y %u-%u | now %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+-            "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+-            okReads, errors, changed, fingerFrames, gSink != nullptr, native_touch_hid_reports, native_touch_data2,
+-            native_hid_stage, native_hid_touch_status, gts8_hid_obs_count[2], gts8_hid_obs_last[2], gts8_hid_obs_count[3], gts8_hid_obs_last[3],
+-            gts8_hid_obs_count[4], gts8_hid_obs_last[4], gts8_hid_obs_count[6], gts8_hid_obs_last[6],
+-            native_touch_edge_stats[0], native_touch_edge_stats[1], native_touch_edge_stats[2], native_touch_edge_stats[3],
+-            native_touch_hid_multi[0], native_touch_hid_multi[1], native_touch_hid_multi[2], seen0[0], seen0[1], seen0[2], seen0[3], seen0[4], seen0[5], seen0[6], seen0[7], nSeen0,
+-            seen6[0], seen6[1], seen6[2], seen6[3], nSeen6, minX, maxX, minY, maxY,
+-            ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10], ev[11], ev[12], ev[13], ev[14], ev[15],
+-            ev[16], ev[17], ev[18], ev[19], ev[20], ev[21], ev[22], ev[23], ev[24], ev[25], ev[26], ev[27], ev[28], ev[29], ev[30],
+-            ev[31], ev[32], ev[33], ev[34], ev[35]);
+-    }
+-    uint32_t ws = 0;
+-    uint32_t rs = i2cXfer(0x01, reg0, 1, ev, 65, &ws);
+-    if (!(rs & 1u) || (rs & 0x00fffffe & ~0x80u)) {
+-      native_touch_fail_step = 20; native_touch_stage_value = rs; native_touch_data0 = ws;
+-      if (++errors > 50) { IOSleep(100); }
+-      if (++consecFail >= 8) {   // ~1.6 s of unbroken failures: the engine is wedged, re-init it instead of waiting for a reboot
++    bool ok = goodixRead(gEvents, ev, gts8u::prefix);
++    if (ok && ev[0]) {
++      // Follow the Samsung Berlin driver's two-event fast path. No tail
++      // transfer is issued for a header with an invalid checksum.
++      bool valid = gts8u::checksum(ev, gts8u::head);
++      if (!valid) {
++        ok = goodixRead(gEvents, ev, gts8u::prefix);
++        valid = ok && ev[0] && gts8u::checksum(ev, gts8u::head);
++      }
++      const unsigned n = ev[2] & 15;
++      const unsigned tail = valid && n > 2 ? (n-2)*gts8u::record : 0;
++      if (tail) ok = goodixRead(gEvents + gts8u::prefix, ev + gts8u::prefix, tail);
++      if (ok && ev[0]) ok = goodixAck();
++      if (ok && valid && (ev[0] & 0x80)) {
++        ok = contacts.apply(ev, gts8u::prefix + tail);
++        if (ok) {
++          const unsigned count = contacts.hid(gRotate, ids, xs, ys);
++          if (count || lastCount) publish(count, ids, xs, ys);
++          if (count) native_touch_data2 = (unsigned(xs[0]) << 16) | unsigned(ys[0]);
++          lastCount = count;
++          native_touch_ready = native_touch_ready + 1;
++        }
++      } else if (!valid) ok = false;
++    }
++    if (!ok) {
++      native_touch_fail_step = 20;
++      // A missed delta can otherwise leave a stuck mouse button.
++      if (lastCount) { contacts = {}; lastCount = 0; publish(0, ids, xs, ys); }
++      if (++failures >= 8) {
+         seGeniReinit();
+-        ++recoveries;
+-        printf("gts8-touch: panel unresponsive (%u reads in a row), re-initialized the I2C engine (recovery %u)\n", consecFail, recoveries);
+-        consecFail = 0;
++        failures = 0;
++        if (!goodixIdentify()) {
++          native_touch_fail_step = 21;
++          printf("gts8u-touch: lost controller, stopping\n");
++          thread_terminate(current_thread());
++          return;
++        }
+       }
+-      IOSleep(8);
+-      continue;
+-    }
+-    consecFail = 0;
+-    native_touch_ready = native_touch_ready + 1;
+-    okReads++;
+-    bool diff = false;
+-    for (unsigned i = 0; i < 12; ++i) { if (prev[i] != ev[i]) diff = true; prev[i] = ev[i]; }
+-    if (diff) ++changed;
+-    {
+-      bool f = false; for (unsigned i = 0; i < nSeen0; ++i) f |= seen0[i] == ev[0];
+-      if (!f && nSeen0 < 8) seen0[nSeen0++] = ev[0];
+-      f = false; for (unsigned i = 0; i < nSeen6; ++i) f |= seen6[i] == ev[6];
+-      if (!f && nSeen6 < 4) seen6[nSeen6++] = ev[6];
+-      unsigned x = (unsigned(ev[1]) << 4) | (ev[3] >> 4), y = (unsigned(ev[2]) << 4) | (ev[3] & 15);
+-      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+-    }
+-    int ids[kSlots], xs[kSlots], ys[kSlots];
+-    unsigned count = 0;
+-    for (unsigned i = 0; i < kSlots; ++i) {
+-      const uint8_t *e = ev + 6 * i;
+-      unsigned status = e[0] & 7, id = e[0] >> 3;
+-      // Samsung firmware (nt36523_tablet_i2c/nt36xxx.c): 0 finger, 3 glove, 5 palm are contacts; id 0 or > 10 is empty.
+-      if ((status != 0 && status != 3 && status != 5) || id < 1 || id > kSlots) continue;
+-      unsigned x = (unsigned(e[1]) << 4) | (e[3] >> 4), y = (unsigned(e[2]) << 4) | (e[3] & 15);
+-      if (x >= kPanelW || y >= kPanelH) continue;
+-      long fx = x, fy = y, fw = kPanelW, fh = kPanelH;
+-      if (gRotate == 1) { fx = y; fy = long(kPanelW) - 1 - x; fw = kPanelH; fh = kPanelW; }
+-      else if (gRotate == 3) { fx = long(kPanelH) - 1 - y; fy = x; fw = kPanelH; fh = kPanelW; }
+-      ids[count] = int(id); xs[count] = int(fx * kHidW / fw); ys[count] = int(fy * kHidH / fh);
+-      ++count;
+-    }
+-    if (count || lastCount) publish(count, ids, xs, ys);
+-    if (count) ++fingerFrames;
+-    if (count) { native_touch_data1 = ev[0]; native_touch_data2 = (unsigned(xs[0]) << 16) | unsigned(ys[0]); }
+-    lastCount = count;
+-    IOSleep(count ? 8 : 33);
++    } else { failures = 0; native_touch_fail_step = 0; }
++    IOSleep(!ok ? 50 : lastCount ? 6 : 16);
+   }
+ }
+ 
+@@ -1304,10 +1387,9 @@
+ bool touchProbeStart(void) {
+   unsigned diag = 0;
+   PE_parse_boot_argn("gts8-touch-diag", &diag, sizeof(diag));
+-  gDiag = diag;
+-  gRotate = 0;
+-  PE_parse_boot_argn("gts8-rotate", &gRotate, sizeof(gRotate));
+-  if (gRotate != 1 && gRotate != 3) gRotate = 0;
++  gRotate = 1;
++  PE_parse_boot_argn("gts8-touch-rotate", &gRotate, sizeof(gRotate));
++  if (gRotate > 3) gRotate = 1;
+   uint32_t spmiVer = 0, spmiApid = 0xffff, spmiOld = 0xff;
+ #if !(defined(GTS8_TOUCH_MACOS) && GTS8_TOUCH_MACOS)
+   {
+@@ -1381,15 +1463,17 @@
+   // The AHB branches run under hardware clock gating (CBCR bit 1), so their CLK_OFF reads 1 while idle; the
+   // serial clock's own CLK_OFF is the one to trust.
+   bool clocks = !(cb0b & 0x80000000u);
+-  // Pins: Linux's tsp_i2c_active state, GPIO28/29 function qup8 (select 1), 2 mA, no bias (the board pulls up).
+-  wr(tlmm28, 0, 1u << 2);
+-  wr(tlmm29, 0, 1u << 2);
++  // Pins: Linux's tsp_i2c_active state, GPIO28/29 function qup8 (select 1), 2 mA, pull-up (rev05 base DTS, phandle fb).
++  wr(tlmm28, 0, (1u << 2) | 3u);
++  wr(tlmm29, 0, (1u << 2) | 3u);
++  // DTBO fragment 80, berlin_attn_irq: GPIO input, no bias.
++  wr(tlmm46, 0, p46 & ~((1u << 9) | 0x3fu));
+   IODelay(50);
+   uint32_t p28b = rd(tlmm28, 0), p29b = rd(tlmm29, 0);
+ 
+-  uint32_t fw = 0, ifd = 0, st = 0, hw = 0, mclk = 0, csel = 0, scl = 0, ws = 0, rs = 0, ws2 = 0, rs2 = 0;
+-  uint8_t r1[8] = {}, r2[8] = {};
+-  uint32_t smmuState = 0, pageStatus = 0, dmaMode = 0, gsiEv = 0, genCfg = 0, txIn = 0;
++  uint32_t fw = 0, ifd = 0, st = 0, hw = 0, mclk = 0, csel = 0, scl = 0;
++  bool identified = false;
++  uint32_t smmuState = 0;
+   const char *smmuErr = nullptr;
+   if (clocks) {
+     fw = rd(se, FW_REV); ifd = rd(se, IF_DISABLE); st = rd(se, STATUS); hw = rd(se, HW_PARAM0);
+@@ -1413,43 +1497,29 @@
+         smmuErr = "no DMA buffer or SMMU map";
+       }
+       if (!smmuErr) {
+-        // geni_se_init + DMA mode (geni_se_select_mode(GENI_SE_DMA)), 8-bit packing.
+-        // geni_se_init (geni-se.c): GSI events off (firmware left the engine in GSI mode), default clock gating,
+-        // outputs and force-default, then the interrupt sources.
+-        wr(se, 0xe18 /* SE_GSI_EVENT_EN */, 0);
+-        wr(se, M_IRQ_CLEAR, 0xffffffff); wr(se, S_IRQ_CLEAR, 0xffffffff);
+-        wr(se, DMA_TX_CLR, 0xffffffff); wr(se, DMA_RX_CLR, 0xffffffff);
+-        wr(se, 0x28 /* SE_GENI_CGC_CTRL */, rd(se, 0x28) | 0x7f);
+-        wr(se, 0x24 /* GENI_OUTPUT_CTRL */, 0x7f);
+-        wr(se, 0x20 /* GENI_FORCE_DEFAULT_REG */, 1);
+-        wr(se, DMA_GENERAL_CFG, rd(se, DMA_GENERAL_CFG) | 0xf);
+-        wr(se, SE_IRQ_EN, 0xf);
+-        wr(se, M_IRQ_EN, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10) | (1u << 11) | (1u << 12));
+-        wr(se, TX_PACK0, 0x0007F8FE); wr(se, TX_PACK1, 0x000FFEFE);
+-        wr(se, RX_PACK0, 0x0007F8FE); wr(se, RX_PACK1, 0x000FFEFE); wr(se, BYTE_GRAN, 0);
+-        wr(se, DMA_MODE, 1);
+-        // 400 kHz from 19.2 MHz (i2c-qcom-geni table: div 2, t_high 5, t_low 11, t_cycle 22).
+-        wr(se, CLK_SEL, 0); wr(se, M_CLK_CFG, (2u << 4) | 1); wr(se, SCL_CNT, (5u << 20) | (11u << 10) | 22u);
+-        // NT36523 (nt36xxx): point the firmware address 0x01 at the event buffer page (0x2FE00), then read the reset
+-        // state at 0x60 (0xA0-0xA3 once the firmware runs). Address 0x62 is the hardware/boot address.
+-        dmaMode = rd(se, DMA_MODE); gsiEv = rd(se, 0xe18); genCfg = rd(se, DMA_GENERAL_CFG);
+-        static const uint8_t page[3] = {0xff, 0x02, 0xfe};
+-        static const uint8_t r60[1] = {0x60}, r00[1] = {0x00};
+-        uint32_t ps = 0;
+-        i2cXfer(0x01, page, 3, nullptr, 0, &ps);
+-        pageStatus = ps;
+-        txIn = rd(se, 0xc54 /* SE_DMA_TX_LEN_IN */) | (rd(se, DMA_TX_PTR_L) == uint32_t(dmaPhys) ? 0x80000000u : 0);
+-        rs = i2cXfer(0x01, r60, 1, r1, 6, &ws);
+-        if (diag == 1) rs2 = i2cXfer(0x62, r00, 1, r2, 6, &ws2);
++        seGeniInitOn(se);
++        bool answered = false;
++        identified = goodixIdentify(&answered);
++#if defined(GTS8_TOUCH_MACOS) && GTS8_TOUCH_MACOS
++        unsigned rails = 0;
++        if (!identified && !answered && PE_parse_boot_argn("gts8u-rails", &rails, sizeof rails) && rails == 1) {
++          const bool powered = goodixRails();
++          printf("gts8u-touch: DVDD/AVDD votes complete=%u\n", unsigned(powered));
++          if (powered) {
++            seGeniReinit();
++            identified = goodixIdentify();
++          }
++        }
++#endif
+       }
+     }
+   }
+-  if (diag == 1) {
+-    panic("gts8 touch diag: spmi %08x apid %x old %x | GCC s0 %08x m %08x s %08x vote %08x -> s0 %08x m %08x s %08x rcg %08x/%08x core %08x %08x -> %08x %08x | "
+-          "TLMM 28 %08x 29 %08x -> %08x %08x 46 %08x in46 %08x | SE fw %08x ifd %x st %08x hw %08x mclk %08x csel %x scl %08x | "
+-          "smmu %05x %s dma %x gsi %x cfg %x pa %llx | page %08x txin %08x | rd@01 w %08x r %08x %02x %02x %02x %02x %02x %02x | rd@62 w %08x r %08x %02x %02x %02x %02x %02x %02x",
+-          spmiVer, spmiApid, spmiOld, cb0, cbm, cbs, vote0, cb0b, cbmb, cbsb, rcg, rcgCfg, c2, c1, c2b, c1b, p28, p29, p28b, p29b, p46, in46, fw, ifd, st, hw, mclk, csel, scl,
+-          smmuState, smmuErr ? smmuErr : "ok", dmaMode, gsiEv, genCfg, (unsigned long long)dmaPhys, pageStatus, txIn, ws, rs, r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], ws2, rs2, r2[0], r2[1], r2[2], r2[3], r2[4], r2[5]);
++  if (diag || !identified) {
++    printf("gts8u-touch: found %u spmi %x/%x/%x clk %x/%x/%x vote %x -> %x/%x/%x rcg %x/%x core %x/%x -> %x/%x "
++           "pins %x/%x -> %x/%x irq %x/%x SE %x/%x/%x/%x/%x/%x/%x DMA %x %s\n",
++           unsigned(identified), spmiVer, spmiApid, spmiOld, cb0, cbm, cbs, vote0, cb0b, cbmb, cbsb, rcg, rcgCfg,
++           c2, c1, c2b, c1b, p28, p29, p28b, p29b, p46, in46, fw, ifd, st, hw, mclk, csel, scl,
++           smmuState, smmuErr ? smmuErr : "ok");
+   }
+   {
+     // Camera stage 1 (camProbe above): here, before the touch thread starts and before gts8_input_done, so its SMMU stream setup
+@@ -1458,7 +1528,7 @@
+     if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam >= 1 && cam <= 4) camProbe();
+     if (cam == 5) gts8CameraPublish();
+   }
+-  if (!smmuErr && dmaVirt && (rs & 1u) && r1[0] >= 0xa0 && r1[0] <= 0xa3) {
++  if (identified) {
+     thread_t th;
+     if (kernel_thread_start(touchThread, nullptr, &th) == KERN_SUCCESS) {
+       thread_deallocate(th);
+--- a/package/Gts8UsbHost.cpp
++++ b/package/Gts8UsbHost.cpp
+@@ -57,6 +57,7 @@
+ extern "C" {
+ // ap_therm and the charger thermistor in 0.1 C (-10000: not read yet), every 10 s, for the CPU frequency log (LegacyDisplayProbe27.cpp).
+ volatile int gts8_ap_therm_x10 = -10000, gts8_chg_therm_x10 = -10000;
++volatile uint64_t gts8u_ap_sample_ms = 0;
+ vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ vm_offset_t phystokv(uint64_t pa);          // osfmk/arm/pmap/pmap.h: the physical aperture of managed RAM
+ int pmap_valid_address(uint64_t pa);
+@@ -1009,9 +1010,9 @@
+                           0x725a8, 0x81740, 0x90f6e, 0xa08bd, 0xaf9a8, 0xbdba5, 0xcaac2, 0xd610c, 0xdfd29, 0xe80ae, 0xeea9e};
+ const int kThmChg[23] = {0xec4b, 0x12160, 0x15cd5, 0x1a7a3, 0x1e588, 0x232a5, 0x2a304, 0x32468, 0x3ba57, 0x464f1, 0x521eb, 0x5f470,
+                          0x6d8cf, 0x7cb4a, 0x8c52c, 0x9c407, 0xabaa9, 0xba12c, 0xc7a4c, 0xd3429, 0xdd74d, 0xe6239, 0xed23a};
+-// sec_thermistor@0 (ap_therm, ADC7 0x144, PM8350 THM1): only shown, as a second look at the board's heat next to chg_thm.
+-const int kThmAp[23] = {0xbd91, 0xf5b3, 0x13a97, 0x17951, 0x1c44a, 0x21fc8, 0x28764, 0x303df, 0x39129, 0x4349f, 0x4e6d4, 0x5b5f8,
+-                        0x692aa, 0x77ec8, 0x87187, 0x96d66, 0xa68ad, 0xb541e, 0xc302e, 0xcf03e, 0xd9dc2, 0xe316d, 0xeaa50};
++// X900ZCU5CWK9 DTBO 3, sec_thermistor@0 (ADC7 0x144), 90 to -20 C.
++const int kThmAp[23] = {0x9c40,0xc350,0xea60,0x13530,0x16cb0,0x1a880,0x24111,0x2b5e6,0x308c5,0x3c85e,0x44244,0x54340,
++                        0x5e227,0x6c5fd,0x7f8a4,0x8b981,0x9b7b3,0xabd3e,0xba3de,0xc6bd3,0xd2619,0xdff4a,0xe7c7c};
+ int adcUv(int code) {return code < 0 ? -1 : int(int64_t(code) * 1875000 / 0x70e4);}
+ // 0.1 C from uV through a table, or kNoTemp outside it (open or shorted thermistor, or beyond 90 / -20 C).
+ int thmTemp(const int (&table)[23], int uv) {
+@@ -3358,6 +3359,11 @@
+     } else if (i2c == 1) {
+         gBattOn = 0;
+     }
++    // With battery and charger tuning disabled, use only the X900 AP
++    // thermistor. ADC access stays on usbThread, as in the battery path.
++    unsigned dynamic = 0;
++    PE_parse_boot_argn("gts8u-dvfs", &dynamic, sizeof dynamic);
++    const bool sampleAp = dynamic == 1 && !gBattOn && i2c == 1 && adcInit();
+     if (bringUp()) {
+         // AppleUSBXHCI has no personality that matches here: its load runs its constructors and IOUSBHostFamily's.
+         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
+@@ -3412,7 +3418,10 @@
+         if (i2c == 1 && gBattOn && !(++battPolls % 4)) battTick();
+         // ap_therm every round (about 0.5 s) for the thermal governor (LegacyDisplayProbe27.cpp, gts8-therm:); the ADC is only used
+         // from this thread.
+-        if (i2c == 1 && gBattOn) gts8_ap_therm_x10 = thmRead(gThmAp);
++        if (i2c == 1 && (gBattOn || sampleAp)) {
++            gts8_ap_therm_x10 = thmRead(gThmAp);
++            __atomic_store_n(&gts8u_ap_sample_ms, gThmAp.goodMs, __ATOMIC_RELEASE);
++        }
+         // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
+         // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
+         // ccwatch=<ms> (default 20): the CC / source watch interval; the VBUS and battery polls stay every 25 rounds.
+--- a/package/LegacyDisplayProbe27.cpp
++++ b/package/LegacyDisplayProbe27.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Bounded offline original lifecycle instrument; no desktop claim.
+ // gts8wifi macOS 27.3 (26C5035r): UniXNU-sheng's package/LegacyDisplayProbe.cpp (the macOS/iPadOS 27 board half of the GOP Legacy
+-// display) with the sheng board drivers removed. The display is the UEFI GOP framebuffer (1600 x 2560 portrait), CPU copies only;
++// display) with the sheng board drivers removed. The display is the UEFI GOP framebuffer (2960 x 1848 landscape), CPU copies only;
+ // built by scripts/build-gop-legacy-display-27.py. The iPadOS 17 build keeps package/LegacyDisplayProbe.cpp.
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceMemory.h>
+@@ -18,6 +18,7 @@
+ #include <pexpert/pexpert.h>
+ #include <mach/kmod.h>
+ #include <machine/machine_routines.h>
++#include "Gts8uDesktop.h"
+ extern "C" kmod_info_t g_kernel_kmod_info;
+ extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+ extern "C" IOService *native_legacy_display_allocate(void);
+@@ -78,6 +79,13 @@
+ volatile uint32_t native_legacy_transfer_calls;
+ extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));   // Gts8GpuProbe.cpp: [1] the level voted per GPU job
+ static uint32_t gGpuBusyLevel;   // the thermal governor's dynamic GPU clock (gpu-pin, gpu-dyn)
++static bool gUltraDvfs;
++static unsigned gLogStalled;
++void gts8u_log_stall(unsigned stalled) {
++    __atomic_store_n(&gLogStalled, stalled, __ATOMIC_SEQ_CST);
++    if (stalled && &native_gpu_dcvs) __atomic_store_n(&native_gpu_dcvs[1], 1u, __ATOMIC_SEQ_CST);
++}
++extern "C" volatile uint64_t gts8u_ap_sample_ms;
+ volatile int native_legacy_transfer_status=-1;
+ volatile uint64_t native_legacy_transfer_bytes,native_legacy_transfer_request;
+ volatile uint32_t native_legacy_retirement_calls,native_legacy_retired_generation,native_legacy_presented_generation,native_legacy_retired_frames;
+@@ -207,6 +215,25 @@
+ // and retired. Times are microseconds since boot; the last 64 are kept.
+ struct SwapEvent {uint64_t submitted,offered,done;uint32_t number;};
+ static SwapEvent swapEvents[64];static uint32_t swapEventCount;
++// Publish only completed durations, without sampling a partially overwritten
++// SwapEvent on the log thread. No allocation or printing in the render path.
++static uint64_t swapDurations[64];
++static uint32_t swapCompletions;
++static void reportSwapTimes() {
++    static uint32_t previous;
++    const uint32_t end = __atomic_load_n(&swapCompletions, __ATOMIC_RELAXED);
++    const uint32_t fresh = end - previous;
++    previous = end;
++    gts8u::SwapSample sample{};
++    for (uint32_t i = 0; i < fresh && i < 64; ++i) {
++        const uint32_t seq = end - i;
++        const uint64_t packed = __atomic_load_n(&swapDurations[seq % 64], __ATOMIC_ACQUIRE);
++        if (uint32_t(packed >> 32) == seq) sample.add(uint32_t(packed));
++    }
++    if (sample.count)
++        printf("gts8u-swap: n=%u total=%u mean_us=%u p95_us=%u max_us=%u fallbacks=%u\n",
++               sample.count, fresh, sample.mean(), sample.p95(), sample.us[sample.count-1], native_legacy_gpu_fallbacks);
++}
+ extern "C" void native_legacy_swap_stage(unsigned stage) {
+     const uint64_t now=probeNowUs();
+     uint32_t total=swapEventCount;
+@@ -217,7 +244,14 @@
+     for(uint32_t i=first;i<total;++i) {
+         SwapEvent &e=swapEvents[i%64];
+         if(stage==1 && !e.offered && !e.done){e.offered=now;return;}
+-        if(stage==2 && !e.done){e.done=now;if(!e.offered)e.offered=now;return;}
++        if(stage==2 && !e.done){
++            e.done=now;if(!e.offered)e.offered=now;
++            if (e.submitted && now >= e.submitted && now-e.submitted <= UINT32_MAX) {
++                const uint32_t seq = __atomic_add_fetch(&swapCompletions, 1u, __ATOMIC_RELAXED);
++                __atomic_store_n(&swapDurations[seq % 64], (uint64_t(seq) << 32) | (now-e.submitted), __ATOMIC_RELEASE);
++            }
++            return;
++        }
+     }
+ }
+ extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
+@@ -537,6 +571,7 @@
+ volatile uint64_t gts8_log_sequence;
+ extern volatile unsigned int boot_log_state __attribute__((weak_import));
+ extern volatile unsigned int boot_log_rounds __attribute__((weak_import));
++extern volatile unsigned int boot_log_errors __attribute__((weak_import));
+ extern const char *volatile boot_log_open_refusal __attribute__((weak_import));
+ void gts8_log_start(void);
+ extern void gts8_sample_process(const char *) __attribute__((weak_import));
+@@ -953,6 +988,10 @@
+       PE_parse_boot_argn("gpu-pin", &pin, sizeof pin);
+       PE_parse_boot_argn("gpu-dyn", &dyn, sizeof dyn);
+       gGpuBusyLevel = dyn && pin >= 2 && pin <= 12 ? pin : 0;
++      unsigned ultra = 0;
++      PE_parse_boot_argn("gts8u-dvfs", &ultra, sizeof ultra);
++      gUltraDvfs = ultra == 1 && dyn == 1 && pin == 1;
++      if (gUltraDvfs) gGpuBusyLevel = 6; // X900 table: 492 MHz, 220 MHz until cool and active
+     }
+     gHotX10 = (hot < 30 || hot > 70 ? 46 : hot) * 10;
+     // v131: the first read of domain 1's window (0x17d92000) with its cores never started came back as an undefined-instruction
+@@ -1067,8 +1106,28 @@
+             lastTransfer = x;
+             idleTicks = active ? 0 : idleTicks + 1;
+             uint32_t want = idleTicks < 4 ? gGpuBusyLevel : 1;
++            if (gUltraDvfs) {
++                static unsigned coolSamples;
++                const uint64_t ms = probeNowUs()/1000;
++                const uint64_t sample = __atomic_load_n(&gts8u_ap_sample_ms, __ATOMIC_ACQUIRE);
++                const bool fresh = sample && ms >= sample && ms - sample < 2000;
++                // Require BOTH readings. Loss of either, an excessively hot
++                // sample or a governor alert immediately returns to level 1.
++                if (__atomic_load_n(&gLogStalled, __ATOMIC_ACQUIRE) ||
++                    !fresh || state || ap < 0 || ap >= 420 || gLitDieX10 < 0 || die >= 700) coolSamples = 0;
++                else if (coolSamples < 12) ++coolSamples;
++                if (coolSamples < 12) want = 1;
++                if (native_gpu_dcvs[1] != want && (want > 1 || coolSamples < 12))
++                    printf("gts8u-clock: level %u ap=%d die=%d fresh=%u\n",want,ap,die,unsigned(fresh));
++            }
+             if (state >= 2 && want > 8) want = 8;
+-            if (native_gpu_dcvs[1] != want) native_gpu_dcvs[1] = want;
++            if (native_gpu_dcvs[1] != want) __atomic_store_n(&native_gpu_dcvs[1], want, __ATOMIC_SEQ_CST);
++            // The log watchdog can fire after the cool-sample test and
++            // before the vote. Never leave that stale boost in effect.
++            if (gUltraDvfs && want > 1 && __atomic_load_n(&gLogStalled, __ATOMIC_SEQ_CST)) {
++                want = 1;
++                __atomic_store_n(&native_gpu_dcvs[1], want, __ATOMIC_SEQ_CST);
++            }
+             busyTicks += want > 1;
+             if (++ticks == 120) {
+                 printf("gts8-gpu: dynamic clock: busy level %u for %u of the last 60 s\n", gGpuBusyLevel, busyTicks / 2);
+@@ -1181,6 +1240,7 @@
+         said = true;
+         printf("gts8-therm: WATCHDOG: governor silent for about %llu s, stage \"%s\"\n", (unsigned long long)(now - sameSince) * 2, gThermStage);
+         bigApply(false, kNoTemp, "governor silent (watchdog)");
++        if (gUltraDvfs && &native_gpu_dcvs) native_gpu_dcvs[1] = 1;
+     }
+ }
+ void gts8ThermStart()
+@@ -1423,6 +1483,8 @@
+     // 7 minutes on this board). Only the blocks that changed are written: a few KiB a round instead of the whole 1 MiB ring.
+     unsigned ringMode = 0;
+     PE_parse_boot_argn("logring", &ringMode, sizeof ringMode);
++    const bool desktop = gts8u::desktopLog(PE_parse_boot_argn);
++    if (desktop) printf("gts8u-log: desktop counters only\n");
+     const uint64_t streamCap = (blocks - 1) * 4096;
+     uint8_t *stage = ringMode == 1 ? nullptr : static_cast<uint8_t *>(IOMallocZero(1024 * 1024 + 16384));
+     uint64_t appended = 0, lost = 0;
+@@ -1481,8 +1543,17 @@
+                 memcpy(header + 24, &streamCap, 8);
+                 memcpy(header + 32, &now, 8);
+                 memcpy(header + 40, &lost, 8);
+-                native_ufs_log_write(0, 1, header);
+-                native_ufs_log_sync();
++                // An unchanged message buffer needs neither another header
++                // nor a whole-LUN cache flush. Keep the in-memory heartbeat.
++                if (n || !desktop) {
++                    const int headerOk = native_ufs_log_write(0, 1, header);
++                    const int synced = native_ufs_log_sync();
++                    if ((!ok || !headerOk || !synced) && &boot_log_errors) {
++                        boot_log_errors = boot_log_errors + 1;
++                        if (boot_log_errors == 1)
++                            printf("gts8u-log: failed text=%u header=%d sync=%d\n", unsigned(!ok), !headerOk, !synced);
++                    }
++                }
+                 if (&boot_log_rounds) boot_log_rounds = boot_log_rounds + 1;
+             }
+         } else if (!stage && m && m->bufc && m->size > 0) {
+@@ -1531,7 +1602,8 @@
+                    (unsigned long long)native_legacy_copy_n, native_legacy_vsync_count, vsyncHz,
+                    (unsigned long long)vsyncEvents[0], (unsigned long long)vsyncEvents[1], (unsigned long long)vsyncEvents[2],
+                    (unsigned long long)vsyncEvents[3], (unsigned long long)vsyncEvents[4]);
+-            {
++            if (desktop) reportSwapTimes();
++            if (!desktop || gts8_log_sequence <= 60) {
+                 // The Metal accelerator WindowServer looks for (IOAccelerator with MetalPluginName).
+                 OSDictionary *match = IOService::serviceMatching("IOAccelerator");
+                 IOService *accel = match ? IOService::copyMatchingService(match) : nullptr;
+@@ -1565,13 +1637,16 @@
+             gts8IpiReport();
+             gts8ThermWatch();
+             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
+-            if (gts8_thread_report && gts8_log_sequence % 15 == 0) {gts8_thread_report(); gts8HotSample();}
++            if (gts8_thread_report && gts8_log_sequence % 15 == 0) {
++                gts8_thread_report();
++                if (!desktop) gts8HotSample();
++            }
+             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
+             // Thread samples (about 2 KiB each round): every 10 s for the first 2 minutes, then once a minute so a long run does
+             // not fill the log with them (samplefast=1 keeps every 10 s).
+             static int sampleFast = -1;
+             if (sampleFast < 0) {unsigned v = 0; sampleFast = PE_parse_boot_argn("samplefast", &v, sizeof v) && v == 1;}
+-            if (gts8_sample_process && (sampleFast || gts8_log_sequence <= 60 || gts8_log_sequence % 30 == 0)) {
++            if (!desktop && gts8_sample_process && (sampleFast || gts8_log_sequence <= 60 || gts8_log_sequence % 30 == 0)) {
+                 gts8_sample_process("WindowServer");
+                 gts8_sample_process("loginwindow");
+                 static char extra[32]; static bool parsed;
+@@ -1632,7 +1707,7 @@
+     thread_t thread = THREAD_NULL;
+     if (kernel_thread_start(gts8GpuThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+ }
+-// Touch (macOS): the HID device (HidInputProbe27.cpp, offline-hid-input=1 offline-hid-home=1 touch-hid=1) and the NT36523 touch
++// Touch (macOS): the HID device (HidInputProbe27.cpp, offline-hid-input=1 offline-hid-home=1 touch-hid=1) and the Goodix Berlin touch
+ // controller (Gts8TouchProbe.cpp, native-touch=1), on their own thread: the HID start waits up to 5 s for IOHIDResource.
+ int native_hid_input_probe(void);
+ extern "C++" bool touchProbeStart(void);
+@@ -1717,11 +1792,11 @@
+         OSArray *ranges=OSArray::withCapacity(1);
+         if(nub && memory && ranges && parent && nub->init()) {
+             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
+-            // macOS: the panel's density (Galaxy Tab S8, 11 inch, 1600 x 2560: 274 dots per inch), which the framebuffer reports as its
++            // macOS: the panel's density (SM-X900 HWC reports 240.20 x 239.49 dpi), which the framebuffer reports as its
+             // dot pitch and turns into the display's physical size. Without one WindowServer sees a 0 x 0 inch panel and makes the
+             // unscaled mode the default (sheng macOS run40); with it the default is the 2x mode, 800 x 1280 points.
+             {
+-                const uint32_t dotsPerInch=274;
++                const uint32_t dotsPerInch=240;
+                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
+             }
+             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
+--- a/package/SourceStorage.cpp
++++ b/package/SourceStorage.cpp
+@@ -11,6 +11,7 @@
+ #include <IOKit/IOLib.h>
+ #include <kern/thread.h>
+ #include <mach/vm_types.h>
++#include "Gts8uDesktop.h"
+ 
+ // Cupid bring-up: the UFS interrupt path deliberately stays in the polled
+ // mode. Provide a refusing SPI mask helper with a board-unique name so it
+@@ -47,8 +48,9 @@
+ 
+ // Without the board page nothing shows the writer's state, so a log that cannot be written stops the boot
+ // with the reason on the panic screen instead of leaving an unattended run without a log.
+-// Once it writes, a writer whose rounds stop for 20 s (a hang elsewhere that blocks it) also panics: the panic screen's log flush then
+-// keeps the message buffer up to the hang.
++// A diagnostic thread can itself block. Once the X900 desktop has logged
++// successfully, report a stall once and inhibit GPU boost until it advances.
++extern "C" void gts8u_log_stall(unsigned) __attribute__((weak_import));
+ static void boot_log_check(void *, wait_result_t)
+ {
+     unsigned waited = 0;
+@@ -59,14 +61,21 @@
+     if (!boot_log_rounds)
+         panic("SourceStorage: log has no log (state %u, rounds %u, errors %u, open: %s)", boot_log_state,
+               boot_log_rounds, boot_log_errors, boot_log_open_refusal ? boot_log_open_refusal : "no refusal");
+-    uint32_t last = boot_log_rounds;
+-    for (unsigned still = 0; boot_log_state == 2; IOSleep(1000)) {
++    const bool desktop = gts8u_log_stall && gts8u::desktopLog(PE_parse_boot_argn);
++    gts8u::LogWatch watch{boot_log_rounds, 0};
++    for (;;) {
++        IOSleep(1000);
++        if (boot_log_state != 2) break;
+         const uint32_t now = boot_log_rounds;
+-        still = now == last ? still + 1 : 0;
+-        last = now;
+-        if (still >= 20)
++        const auto event = watch.observe(now);
++        if (event == gts8u::LogWatch::none) continue;
++        if (!desktop)
+             panic("SourceStorage: log writer stalled for 20 s after %u rounds (errors %u)", now, boot_log_errors);
+-    }
++        const bool stalled = event == gts8u::LogWatch::stalled;
++        gts8u_log_stall(unsigned(stalled));
++        printf("gts8u-log: %s rounds=%u errors=%u\n", stalled ? "stalled" : "resumed", now, boot_log_errors);
++    }
++    thread_terminate(current_thread());
+ }
+ 
+ 
