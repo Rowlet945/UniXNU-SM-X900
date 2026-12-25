@@ -20,6 +20,7 @@ jobs:
         shell: bash
     steps:
       - name: Fetch the selected public revision
+        id: fetch
         run: |
           exec >/dev/null 2>&1
           set -euo pipefail
@@ -29,8 +30,10 @@ jobs:
           git checkout -q --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Run synthetic Goodix and desktop tests
-        run: bash ci/check.sh host >/dev/null 2>&1
+        run: bash ci/check.sh host 2>/dev/null
       - name: Compile and verify the freestanding arm64e object
-        run: bash ci/check.sh arm64e >/dev/null 2>&1
+        if: "!cancelled() && steps.fetch.outcome == 'success'"
+        run: bash ci/check.sh arm64e 2>/dev/null
       - name: Check driver patch against the pinned X700 sources
+        if: "!cancelled() && steps.fetch.outcome == 'success'"
         run: bash ci/patch.sh >/dev/null 2>&1
